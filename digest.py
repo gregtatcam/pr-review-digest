@@ -323,7 +323,14 @@ def summarize_reviewers(pr):
             key = "(a team)"
         else:
             continue
-        reviewers.setdefault(key, {"last": None, "state": None, "approved_oid": None})
+        info = reviewers.setdefault(
+            key, {"last": None, "state": None, "approved_oid": None}
+        )
+        # A review asked for again after an approval: GitHub keeps the old
+        # review as APPROVED but waits for a new one, so it isn't approved.
+        if info["state"] == "APPROVED":
+            info["state"] = "COMMENTED"
+            info["approved_oid"] = None
 
     return reviewers
 

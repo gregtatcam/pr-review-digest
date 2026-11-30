@@ -191,6 +191,9 @@ Reading the table:
     orange   reviewed (commented or requested changes), not approved
     red      review requested, nothing submitted yet
 
+  An approval followed by a new review request (re-requested on GitHub)
+  no longer counts as approved: the reviewer shows as orange.
+
 Running the web page
 --------------------
 
