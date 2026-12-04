@@ -195,11 +195,13 @@ Reading the table:
   no longer counts as approved: the reviewer shows as orange.
 
   On the web page an orange reviewer whose comments were all resolved is
-  drawn half green, half orange: they left inline comments, and every one
-  of those threads is marked resolved on GitHub. A reply from the PR's
-  author is not enough, and neither are commits pushed after the review:
-  neither says the comment was dealt with. A reviewer who left only a
-  review summary, with no inline comments, stays orange. The tooltip gives
+  drawn half green, half orange: they left comments, and every one of them
+  is resolved. An inline comment is resolved when its thread is marked
+  resolved on GitHub. A general comment (a review with a summary and no
+  inline comments) can't be resolved there; it counts as resolved when the
+  PR's author gave it a thumbs up. A reply from the PR's author is not
+  enough, and neither are commits pushed after the review: neither says
+  the comment was dealt with. The tooltip gives
   the counts: the threads not resolved, and how many of those have the
   author's reply last. The other outputs show such a reviewer as orange.
 

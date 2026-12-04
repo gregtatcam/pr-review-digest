@@ -109,7 +109,7 @@ MAX_TEXT = 3500
 # Fetched PR data is reused for 4 hours unless --force is given.
 CACHE_FILE = Path.home() / ".cache" / "pr-review-digest" / "prs.json"
 CACHE_MAX_AGE = 4 * 3600
-CACHE_VERSION = 5  # bump when the fetched fields change
+CACHE_VERSION = 6  # bump when the fetched fields change
 
 # TERM_PROGRAM values of terminals that support OSC 8 hyperlinks. Elsewhere
 # (e.g. Apple Terminal) the PR URL is printed on its own line instead.
@@ -121,7 +121,7 @@ STATUS_EMOJI = {
     "stale": ("large_yellow_circle", "🟡"),
     "none": ("red_circle", "🔴"),
     "reviewed": ("large_orange_circle", "🟠"),
-    # Reviewed, not approved, and none of their comment threads is open. The
+    # Reviewed, not approved, and none of their comments is open. The
     # web page draws it half green; there is no such emoji, so here it looks
     # like "reviewed".
     "addressed": ("large_orange_circle", "🟠"),
@@ -200,11 +200,23 @@ query($ids: [ID!]!) {
 # whether a reviewer's comments were all dealt with. Asked for apart from the
 # details, a few PRs at a time and only for the PRs that need it (see
 # needs_threads): with the comments in, GitHub times out on bigger requests.
+# With them, on the first page, the reviews that are a general comment: a
+# summary with no inline comments. Such a review can't be resolved on GitHub;
+# the PR author's thumbs up on it stands for that (see general_comments).
 THREADS_QUERY = """
-query($ids: [ID!]!, $after: String) {
+query($ids: [ID!]!, $after: String, $reviews: Boolean!) {
   nodes(ids: $ids) {
     ... on PullRequest {
       id
+      author { login }
+      reviews(last: 100) @include(if: $reviews) {
+        nodes {
+          author { login }
+          state
+          comments { totalCount }
+          reactions(content: THUMBS_UP, first: 100) { nodes { user { login } } }
+        }
+      }
       reviewThreads(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -312,9 +324,34 @@ def comment_login(comments):
     return ((nodes[0]["author"] or {}).get("login", "") if nodes else "").lower()
 
 
+def general_comments(pr):
+    """Return a thread for each review of a THREADS_QUERY PR that is a general
+    comment: submitted with a summary and no inline comments, and not an
+    approval. There is nothing to resolve on GitHub for it, so it counts as
+    resolved when the PR's author gave it a thumbs up."""
+    author = ((pr["author"] or {}).get("login") or "").lower()
+    threads = []
+    for review in pr["reviews"]["nodes"]:
+        if review["state"] in ("APPROVED", "PENDING"):
+            continue
+        if review["comments"]["totalCount"]:
+            continue
+        liked = {
+            ((r["user"] or {}).get("login") or "").lower()
+            for r in review["reactions"]["nodes"]
+        }
+        threads.append({
+            "resolved": bool(author) and author in liked,
+            "opener": ((review["author"] or {}).get("login") or "").lower(),
+            "latest": "",
+        })
+    return threads
+
+
 def fetch_threads(token, ids):
     """Return {PR id: [thread, ...]} for a batch of PR ids, each thread as
     {"resolved", "opener", "latest"} (the last two are lower-case logins).
+    The general comments are among them; see general_comments().
     A PR whose threads could not be fetched is left out: the digest is
     still worth showing without them."""
     threads = {}
@@ -324,11 +361,16 @@ def fetch_threads(token, ids):
     try:
         while todo:
             batch, after = todo.pop()
-            data = graphql(token, THREADS_QUERY, {"ids": batch, "after": after})
+            data = graphql(
+                token, THREADS_QUERY,
+                {"ids": batch, "after": after, "reviews": after is None},
+            )
             for pr in data["nodes"]:
                 if not pr:  # a PR that closed or went private meanwhile
                     continue
                 conn = pr["reviewThreads"]
+                if after is None:
+                    threads.setdefault(pr["id"], []).extend(general_comments(pr))
                 threads.setdefault(pr["id"], []).extend(
                     {
                         "resolved": t["isResolved"],
@@ -452,8 +494,8 @@ def summarize_reviewers(pr):
             info["state"] = "COMMENTED"
             info["approved_oid"] = None
 
-    # How many review threads each reviewer opened, and how many of those are
-    # not resolved. Of the unresolved ones, how many have the PR author's
+    # How many review threads each reviewer opened (a general comment counts
+    # as one; see general_comments), and how many of those are not resolved. Of the unresolved ones, how many have the PR author's
     # reply last: answered, but nobody confirmed it by resolving the thread.
     # Only for PRs whose threads were fetched; see needs_threads().
     by_login = {login.lower(): info for login, info in reviewers.items()}
@@ -479,9 +521,10 @@ def reviewer_status(info, head_oid):
         return "approved"
     if info["state"] is None:
         return "none"
-    # Reviewed, not approved. "addressed" when they left inline comments and
-    # every one of those threads is resolved. A reply alone doesn't count:
-    # it says the author answered, not that the comment was dealt with.
+    # Reviewed, not approved. "addressed" when they left comments and every
+    # one is resolved: an inline comment's thread marked resolved, a general
+    # comment given a thumbs up by the PR's author. A reply alone doesn't
+    # count: it says the author answered, not that the comment was dealt with.
     threads = info.get("threads")
     if threads and threads[0] == 0:
         return "addressed"
