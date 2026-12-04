@@ -194,6 +194,15 @@ Reading the table:
   An approval followed by a new review request (re-requested on GitHub)
   no longer counts as approved: the reviewer shows as orange.
 
+  On the web page an orange reviewer whose comments were all resolved is
+  drawn half green, half orange: they left inline comments, and every one
+  of those threads is marked resolved on GitHub. A reply from the PR's
+  author is not enough, and neither are commits pushed after the review:
+  neither says the comment was dealt with. A reviewer who left only a
+  review summary, with no inline comments, stays orange. The tooltip gives
+  the counts: the threads not resolved, and how many of those have the
+  author's reply last. The other outputs show such a reviewer as orange.
+
 Running the web page
 --------------------
 
@@ -208,6 +217,12 @@ reviewer, milestone check boxes, date, title contains / doesn't contain,
 and "not approved". Check boxes and the date apply immediately; after
 typing in a text field press "Apply". "Force refresh" fetches new data from
 GitHub regardless of the cache.
+
+The last filters are remembered in the browser: opening the page with no
+filters in its address goes back to them, and "Clear filters" forgets them.
+When the data is fetched again from outside the page (another tab, or a
+request for "/?force=1"), an open page reloads itself with its filters
+within half a minute, or as soon as it gets the focus.
 
 Clicking a column header sorts the table by that column; clicking it again
 reverses the order. "PR" sorts by repository and number, "Effort" by the

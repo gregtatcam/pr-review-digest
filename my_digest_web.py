@@ -93,6 +93,7 @@ STATUS_TEXT = {
     "approved": "approved",
     "stale": "approved, PR updated since",
     "reviewed": "reviewed, not approved",
+    "addressed": "reviewed, not approved, comments resolved",
     "none": "not reviewed yet",
 }
 
@@ -154,6 +155,16 @@ PAGE = """<!DOCTYPE html>
   .updated {{ font-weight: 700; color: #1f2328; }}
   .problem {{ color: #cf222e; font-weight: 600; }}
   .reviewer {{ white-space: nowrap; }}
+  /* A reviewer's status. Drawn rather than an emoji, for the half and half
+     one: reviewed, not approved, and all their comments were addressed. */
+  .dot {{ display: inline-block; width: 0.85em; height: 0.85em;
+          border-radius: 50%; vertical-align: -0.08em; margin-right: 3px; }}
+  .dot.approved {{ background: #2da44e; }}
+  .dot.stale {{ background: #e3b341; }}
+  .dot.reviewed {{ background: #f0883e; }}
+  .dot.none {{ background: #d1242f; }}
+  .dot.addressed {{ background: linear-gradient(90deg, #2da44e 50%, #f0883e 50%); }}
+  .legend {{ margin-left: 12px; white-space: nowrap; }}
   .nowrap {{ white-space: nowrap; }}
   /* Small inline icon buttons: copy the branch name, show the description. */
   .icon {{ border: none; background: none; padding: 0 2px; margin-left: 4px;
@@ -206,10 +217,32 @@ PAGE = """<!DOCTYPE html>
   .desc.open {{ display: block; }}
   .ticket {{ margin-right: 8px; }}
 </style>
+<script>
+  // The filters live in the URL. Remember the last ones, and when the page
+  // is opened without any (a bookmark, a new tab, a bare reload), go back to
+  // them. "Clear filters" forgets them.
+  (() => {{
+    const KEY = "pr-digest-filters";
+    try {{
+      const params = new URLSearchParams(location.search);
+      if (params.has("clear")) {{
+        localStorage.removeItem(KEY);
+        history.replaceState(null, "", "/");
+      }} else if ([...params.keys()].length) {{
+        // Never remember a refetch.
+        params.delete("force");
+        localStorage.setItem(KEY, "?" + params);
+      }} else {{
+        const saved = localStorage.getItem(KEY);
+        if (saved && saved.length > 1) location.replace("/" + saved);
+      }}
+    }} catch (e) {{}}
+  }})();
+</script>
 </head>
 <body>
 <h1>{title}</h1>
-<div class="meta">{cache} &nbsp; {legend}</div>
+<div class="meta">{cache}{legend}</div>
 {error}
 <form method="get" id="filters">
   <fieldset>
@@ -256,7 +289,7 @@ PAGE = """<!DOCTYPE html>
     <button type="submit" name="force" value="1"
             title="Fetch the latest PR data from GitHub, then apply the filters">
       Fetch from GitHub</button>
-    <a href="/" title="Clear every filter">Clear filters</a>
+    <a href="/?clear=1" title="Clear every filter">Clear filters</a>
     <button type="button" id="next"
             title="Start a review of the first PR in the table, as it is sorted, that is waiting for your review, in the first free clone">
       Review next</button>
@@ -366,6 +399,24 @@ PAGE = """<!DOCTYPE html>
     }} catch (err) {{}}
   }};
   window.addEventListener("focus", refreshClones);
+  // The data can be fetched again from outside this tab: another tab, the
+  // notifier, or a request for "/?force=1" from a script. Reload when the
+  // server has newer data than this page was made from. The reload keeps
+  // the URL, so the filters stay. Not while a text field is being typed in
+  // or a popup is open.
+  const FETCHED = "{fetched}";
+  const reloadIfRefetched = async () => {{
+    if (document.hidden || document.querySelector(".desc.open")) return;
+    const el = document.activeElement;
+    if (el && el.matches("input[type=text], input[type=date]")) return;
+    try {{
+      const now = (await (await fetch("/fetched")).json()).fetched;
+      if (now && now !== FETCHED) location.reload();
+    }} catch (err) {{}}
+  }};
+  window.addEventListener("focus", reloadIfRefetched);
+  document.addEventListener("visibilitychange", reloadIfRefetched);
+  setInterval(reloadIfRefetched, 30000);
   // Ask the server to do something on this computer; the answer is the
   // error message, empty when it worked.
   const post = async (path, fields) => {{
@@ -557,6 +608,15 @@ def cache_note():
         return ""
     age = int((time.time() - digest.CACHE_FILE.stat().st_mtime) // 60)
     return f"Data fetched {age} min ago."
+
+
+def fetched_stamp():
+    """Identify the fetch the cached data came from; "" when there is none.
+    The page compares it with the one it was made from; see reloadIfRefetched."""
+    try:
+        return str(digest.CACHE_FILE.stat().st_mtime)
+    except OSError:
+        return ""
 
 
 def review_button(row, state):
@@ -1227,9 +1287,37 @@ def reviewers_cell(row):
     if not row["reviewers"]:
         return "no reviewers"
     return "".join(
-        f'<div class="reviewer" title="{STATUS_TEXT[s]}">'
-        f"{digest.STATUS_EMOJI[s][1]} {escape(label)}</div>"
+        f'<div class="reviewer" title="{reviewer_note(row, s, label)}">'
+        f'<span class="dot {s}"></span>{escape(label)}</div>'
         for s, label in row["reviewers"]
+    )
+
+
+def reviewer_note(row, status, label):
+    """Return the tooltip of a reviewer: their status and, for one who
+    reviewed without approving, where their review threads stand."""
+    note = STATUS_TEXT[status]
+    counts = row["threads"].get(label)
+    if not counts or status not in ("reviewed", "addressed"):
+        return note
+    still, total, answered = counts
+    threads = f"{total} comment thread{'' if total == 1 else 's'}"
+    if not still:
+        return (f"{STATUS_TEXT['reviewed']}: their {threads} "
+                f"{'is' if total == 1 else 'are all'} resolved")
+    note = f"{note}: {still} of their {threads} not resolved"
+    if answered == still:
+        return f"{note}, all answered by the author"
+    if answered:
+        return f"{note}, {answered} of those answered by the author"
+    return note
+
+
+def legend():
+    """Return the key to the reviewers' status dots."""
+    return "".join(
+        f'<span class="legend"><span class="dot {s}"></span>{STATUS_TEXT[s]}</span>'
+        for s in ("approved", "stale", "reviewed", "addressed", "none")
     )
 
 
@@ -1326,7 +1414,7 @@ def render(query, data, error=""):
     return PAGE.format(
         title=escape(title),
         cache=escape(cache_note()),
-        legend=escape(digest.LEGEND),
+        legend=legend(),
         error=f'<div class="error">{escape(error)}</div>' if error else "",
         user=escape(first(query, "user")),
         viewer=escape(data["viewer"]),
@@ -1340,6 +1428,7 @@ def render(query, data, error=""):
         not_in=escape(first(query, "not_in")),
         not_approved=checked("not_approved"),
         token=TOKEN,
+        fetched=fetched_stamp(),
         logins=login_options(data),
         rows=table_rows(rows, page_state(data)),
     )
@@ -1365,6 +1454,9 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/clones":
             self.send_json(review_choices(Handler.data))
             return
+        if url.path == "/fetched":
+            self.send_json({"fetched": fetched_stamp()})
+            return
         if url.path != "/":
             self.send_error(404)
             return
@@ -1385,6 +1477,8 @@ class Handler(BaseHTTPRequestHandler):
         body = render(query, Handler.data, error).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        # A reload or a restored tab must not show a kept copy of the table.
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1420,6 +1514,7 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(value).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

@@ -109,7 +109,7 @@ MAX_TEXT = 3500
 # Fetched PR data is reused for 4 hours unless --force is given.
 CACHE_FILE = Path.home() / ".cache" / "pr-review-digest" / "prs.json"
 CACHE_MAX_AGE = 4 * 3600
-CACHE_VERSION = 4  # bump when DETAILS_QUERY's fields change
+CACHE_VERSION = 5  # bump when the fetched fields change
 
 # TERM_PROGRAM values of terminals that support OSC 8 hyperlinks. Elsewhere
 # (e.g. Apple Terminal) the PR URL is printed on its own line instead.
@@ -121,6 +121,10 @@ STATUS_EMOJI = {
     "stale": ("large_yellow_circle", "🟡"),
     "none": ("red_circle", "🔴"),
     "reviewed": ("large_orange_circle", "🟠"),
+    # Reviewed, not approved, and none of their comment threads is open. The
+    # web page draws it half green; there is no such emoji, so here it looks
+    # like "reviewed".
+    "addressed": ("large_orange_circle", "🟠"),
 }
 
 LEGEND = (
@@ -191,6 +195,29 @@ query($ids: [ID!]!) {
   }
 }
 """
+
+# The review threads (inline comments and their replies) of PRs, to tell
+# whether a reviewer's comments were all dealt with. Asked for apart from the
+# details, a few PRs at a time and only for the PRs that need it (see
+# needs_threads): with the comments in, GitHub times out on bigger requests.
+THREADS_QUERY = """
+query($ids: [ID!]!, $after: String) {
+  nodes(ids: $ids) {
+    ... on PullRequest {
+      id
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          isResolved
+          opener: comments(first: 1) { nodes { author { login } } }
+          latest: comments(last: 1) { nodes { author { login } } }
+        }
+      }
+    }
+  }
+}
+"""
+THREADS_BATCH = 5
 
 # PRs per details request (bigger batches take disproportionately longer),
 # reviews per REST page (the API's maximum), and concurrent requests.
@@ -270,6 +297,54 @@ def fetch_review_page(token, repo, number, page):
     return [rest_review(r) for r in rest_get(token, url)]
 
 
+def needs_threads(pr):
+    """True if someone reviewed the PR without approving it: only then does
+    it matter whether their comments were dealt with."""
+    return any(
+        reviewer_status(info, pr["headRefOid"]) == "reviewed"
+        for info in summarize_reviewers(pr).values()
+    )
+
+
+def comment_login(comments):
+    """Return who wrote the one comment of a thread's opener or latest."""
+    nodes = comments["nodes"]
+    return ((nodes[0]["author"] or {}).get("login", "") if nodes else "").lower()
+
+
+def fetch_threads(token, ids):
+    """Return {PR id: [thread, ...]} for a batch of PR ids, each thread as
+    {"resolved", "opener", "latest"} (the last two are lower-case logins).
+    A PR whose threads could not be fetched is left out: the digest is
+    still worth showing without them."""
+    threads = {}
+    # The first page for the whole batch, then the further pages of each PR
+    # that has more than a page of threads, on its own (each has its cursor).
+    todo = [(ids, None)]
+    try:
+        while todo:
+            batch, after = todo.pop()
+            data = graphql(token, THREADS_QUERY, {"ids": batch, "after": after})
+            for pr in data["nodes"]:
+                if not pr:  # a PR that closed or went private meanwhile
+                    continue
+                conn = pr["reviewThreads"]
+                threads.setdefault(pr["id"], []).extend(
+                    {
+                        "resolved": t["isResolved"],
+                        "opener": comment_login(t["opener"]),
+                        "latest": comment_login(t["latest"]),
+                    }
+                    for t in conn["nodes"]
+                )
+                if conn["pageInfo"]["hasNextPage"]:
+                    todo.append(([pr["id"]], conn["pageInfo"]["endCursor"]))
+    except (urllib.error.URLError, RuntimeError):
+        # Some of these PRs may have only part of their threads; drop them all.
+        return {}
+    return threads
+
+
 def fetch_all_prs(token):
     """Return {repo: [pr, ...]} with the open PRs of REPOS and their reviews."""
     with ThreadPoolExecutor(THREADS) as pool:
@@ -310,6 +385,19 @@ def fetch_all_prs(token):
             if page == 1:
                 pr["reviews"] = []
             pr["reviews"] += future.result()
+        # Now that every PR has all its reviews: the review threads of the
+        # PRs that someone reviewed without approving.
+        by_id = {
+            pr["id"]: pr
+            for repo_prs in prs.values() for pr in repo_prs if needs_threads(pr)
+        }
+        wanted = list(by_id)
+        batches = [
+            wanted[i:i + THREADS_BATCH] for i in range(0, len(wanted), THREADS_BATCH)
+        ]
+        for found in pool.map(lambda batch: fetch_threads(token, batch), batches):
+            for pr_id, threads in found.items():
+                by_id[pr_id]["threads"] = threads
     for repo_prs in prs.values():
         # Batches finish in any order; show PRs oldest first like before.
         repo_prs.sort(key=lambda pr: (pr["createdAt"], pr["number"]))
@@ -364,6 +452,23 @@ def summarize_reviewers(pr):
             info["state"] = "COMMENTED"
             info["approved_oid"] = None
 
+    # How many review threads each reviewer opened, and how many of those are
+    # not resolved. Of the unresolved ones, how many have the PR author's
+    # reply last: answered, but nobody confirmed it by resolving the thread.
+    # Only for PRs whose threads were fetched; see needs_threads().
+    by_login = {login.lower(): info for login, info in reviewers.items()}
+    for thread in pr.get("threads") or []:
+        info = by_login.get(thread["opener"])
+        if not info:
+            continue
+        # unresolved, all, unresolved with the author's reply last
+        counts = info.setdefault("threads", [0, 0, 0])
+        counts[1] += 1
+        if not thread["resolved"]:
+            counts[0] += 1
+            if thread["latest"] == (author or "").lower():
+                counts[2] += 1
+
     return reviewers
 
 
@@ -374,6 +479,12 @@ def reviewer_status(info, head_oid):
         return "approved"
     if info["state"] is None:
         return "none"
+    # Reviewed, not approved. "addressed" when they left inline comments and
+    # every one of those threads is resolved. A reply alone doesn't count:
+    # it says the author answered, not that the comment was dealt with.
+    threads = info.get("threads")
+    if threads and threads[0] == 0:
+        return "addressed"
     return "reviewed"
 
 
@@ -470,6 +581,9 @@ def build_row(pr, reviewers, me=None):
     commits since their latest review."""
     title = TITLE_PREFIX.sub("", pr["title"]) + (" [draft]" if pr["isDraft"] else "")
     revs = []
+    # reviewer label -> the counts of the review threads they opened; see
+    # summarize_reviewers()
+    threads = {}
     my_status = None
     mine = None  # my entry among the reviewers, when I'm one
     for login in sorted(reviewers, key=str.lower):
@@ -485,7 +599,10 @@ def build_row(pr, reviewers, me=None):
                 my_status = "unchanged"
             else:
                 my_status = "updated"
-        revs.append((status, f"{login} ({when})" if when else login))
+        label = f"{login} ({when})" if when else login
+        revs.append((status, label))
+        if info.get("threads"):
+            threads[label] = info["threads"]
     size = pr_size(pr)
     effort = review_effort.estimate(pr, my_status)
     return {
@@ -502,6 +619,7 @@ def build_row(pr, reviewers, me=None):
         "milestone": (pr["milestone"] or {}).get("title", ""),
         "author": (pr["author"] or {}).get("login", "ghost"),
         "reviewers": revs,
+        "threads": threads,
         "latest": fmt_date(pr["updatedAt"]),
         "jira": jira_tickets(pr),
         "problems": pr_problems(pr),
